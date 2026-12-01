@@ -8,6 +8,7 @@ on:
     branches: [main]
   workflow_dispatch:
 permissions:
+  actions: read
   contents: read
   pages: write
   id-token: write
@@ -18,7 +19,7 @@ jobs:
   deploy:
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.retry.outputs.page_url || steps.final_attempt.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,5 +27,36 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: .
-      - id: deployment
+      - name: Wait for the Pages artifact to become visible
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in {1..7}; do
+            if artifact_id=$(timeout 10s gh api \
+                "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=github-pages" \
+                --jq '.artifacts[] | select(.expired == false) | .id') && [[ -n "$artifact_id" ]]; then
+              exit 0
+            fi
+            if [[ "$attempt" -lt 7 ]]; then sleep 5; fi
+          done
+          echo "::error::The uploaded github-pages artifact did not become visible."
+          exit 1
+      - name: Deploy to GitHub Pages
+        id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+      - name: Wait before retrying
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 10
+      - name: Retry Pages deployment
+        if: steps.deployment.outcome == 'failure'
+        id: retry
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+      - name: Wait before the final attempt
+        if: steps.retry.outcome == 'failure'
+        run: sleep 20
+      - name: Final Pages deployment attempt
+        if: steps.retry.outcome == 'failure'
+        id: final_attempt
         uses: actions/deploy-pages@v4
